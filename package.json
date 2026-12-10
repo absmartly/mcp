@@ -154,7 +154,7 @@
     "@types/node": "^20.11.0",
     "agents": "^0.0.95",
     "dotenv": "^17.0.0",
-    "esbuild": "0.27.3",
+    "esbuild": "0.28.2",
     "hono": "^4.12.25",
     "jsonwebtoken": "^9.0.2",
     "tsx": "^4.21.0",
