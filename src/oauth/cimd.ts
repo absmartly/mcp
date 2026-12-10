@@ -93,6 +93,13 @@ async function readLimitedText(response: Response, maxBytes: number): Promise<st
   return new TextDecoder().decode(bytes);
 }
 
+function supportsPublicClientAuth(doc: Record<string, unknown>): boolean {
+  const preferred = doc.token_endpoint_auth_method ?? TOKEN_ENDPOINT_AUTH_NONE;
+  if (preferred === TOKEN_ENDPOINT_AUTH_NONE) return true;
+  const supported = doc.token_endpoint_auth_methods_supported;
+  return Array.isArray(supported) && supported.includes(TOKEN_ENDPOINT_AUTH_NONE);
+}
+
 export function parseCimdDocument(clientId: string, document: unknown): CimdClient {
   const doc = (document && typeof document === "object" ? document : {}) as Record<string, unknown>;
   if (doc.client_id !== clientId) throw new CimdError("client_id in the metadata document does not match its URL");
@@ -101,9 +108,9 @@ export function parseCimdDocument(clientId: string, document: unknown): CimdClie
   }
   const redirectUris = (doc.redirect_uris as string[]).filter(isAllowedRedirectUri);
   if (redirectUris.length === 0) throw new CimdError("Metadata document has no allowed redirect_uris");
-  // Only public CIMD clients are supported; private_key_jwt is not implemented.
-  const authMethod = doc.token_endpoint_auth_method ?? TOKEN_ENDPOINT_AUTH_NONE;
-  if (authMethod !== TOKEN_ENDPOINT_AUTH_NONE) throw new CimdError("Only public CIMD clients are supported");
+  // Only public CIMD clients are supported; private_key_jwt is not implemented. A client
+  // that prefers another method but also lists "none" (ChatGPT) is used as a public client.
+  if (!supportsPublicClientAuth(doc)) throw new CimdError("Only public CIMD clients are supported");
   return {
     clientId,
     clientName: typeof doc.client_name === "string" ? doc.client_name : undefined,

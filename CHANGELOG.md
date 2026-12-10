@@ -1,6 +1,12 @@
 # Changelog
 
-## 2.1.0 (unreleased)
+## 2.1.1
+
+### Security
+
+- ChatGPT's Client ID Metadata Document (`https://chatgpt.com/oauth/client.json`, used by ChatGPT Enterprise connectors) is trusted, so those connectors no longer fail with `invalid_client`. `parseCimdDocument` accepts a document whose preferred `token_endpoint_auth_method` is not `none` (ChatGPT prefers `private_key_jwt`) when `none` is listed in `token_endpoint_auth_methods_supported`; the client is used as a public PKCE client.
+
+## 2.1.0 (2026-10-19)
 
 ### Dependencies
 
