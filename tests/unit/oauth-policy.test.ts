@@ -34,6 +34,21 @@ const COPILOT_CLI_DOCUMENT = {
   redirect_uris: ['http://127.0.0.1/', 'http://127.0.0.1/callback'],
   token_endpoint_auth_method: 'none',
 };
+const CHATGPT_CIMD = 'https://chatgpt.com/oauth/client.json';
+const CHATGPT_CALLBACK = 'https://chatgpt.com/connector_platform_oauth_redirect';
+// As served by ChatGPT (Enterprise connectors): prefers private_key_jwt but also supports "none".
+const CHATGPT_DOCUMENT = {
+  client_id: CHATGPT_CIMD,
+  client_uri: 'https://chatgpt.com/',
+  redirect_uris: [CHATGPT_CALLBACK],
+  client_name: 'ChatGPT',
+  token_endpoint_auth_method: 'private_key_jwt',
+  token_endpoint_auth_methods_supported: ['none', 'private_key_jwt'],
+  grant_types: ['authorization_code', 'refresh_token', 'urn:ietf:params:oauth:grant-type:jwt-bearer'],
+  response_types: ['code'],
+  token_endpoint_auth_signing_alg: 'RS256',
+  jwks_uri: 'https://chatgpt.com/oauth/jwks.json',
+};
 const CLAUDE_CALLBACK = 'https://claude.ai/api/mcp/auth_callback';
 const UNTRUSTED_CIMD = 'https://attacker.example/client.json';
 const CLAUDE_CODE_DOCUMENT = {
@@ -70,8 +85,9 @@ export default async function run() {
   }
 
   // --- CIMD ---
-  await asyncTest('trusted CIMD list is exactly the Claude, Claude Code, VS Code, Goose and Copilot CLI documents', () => {
+  await asyncTest('trusted CIMD list is exactly the Claude, Claude Code, VS Code, Goose, Copilot CLI and ChatGPT documents', () => {
     assert.deepStrictEqual([...TRUSTED_CIMD_CLIENT_IDS].sort(), [
+      CHATGPT_CIMD,
       CLAUDE_CODE_CIMD,
       CLAUDE_CIMD,
       COPILOT_CLI_CIMD,
@@ -104,6 +120,14 @@ export default async function run() {
     assert.ok(isRegisteredRedirectUri('http://127.0.0.1:52752/', client.redirectUris));
     assert.ok(isRegisteredRedirectUri('http://127.0.0.1:52752/callback', client.redirectUris));
     assert.ok(!isRegisteredRedirectUri('http://127.0.0.1:52752/other', client.redirectUris));
+  });
+
+  await asyncTest('resolves the ChatGPT document as a public client on its allowlisted callback', async () => {
+    const mock = mockFetch(() => jsonResponse(CHATGPT_DOCUMENT));
+    const client = await resolveCimdClient(CHATGPT_CIMD, { fetch: mock.fetch });
+    assert.strictEqual(client.clientName, 'ChatGPT');
+    assert.deepStrictEqual(client.redirectUris, [CHATGPT_CALLBACK]);
+    assert.strictEqual(client.tokenEndpointAuthMethod, 'none');
   });
 
   await asyncTest('isCimdClientId requires https with a non-root path', () => {
@@ -154,6 +178,7 @@ export default async function run() {
     assert.deepStrictEqual(client.redirectUris, ['http://localhost/callback']);
     assert.throws(() => parseCimdDocument(CLAUDE_CODE_CIMD, { ...CLAUDE_CODE_DOCUMENT, redirect_uris: ['https://attacker.com/cb'] }), CimdError);
     assert.throws(() => parseCimdDocument(CLAUDE_CODE_CIMD, { ...CLAUDE_CODE_DOCUMENT, token_endpoint_auth_method: 'private_key_jwt' }), CimdError);
+    assert.throws(() => parseCimdDocument(CLAUDE_CODE_CIMD, { ...CLAUDE_CODE_DOCUMENT, token_endpoint_auth_method: 'private_key_jwt', token_endpoint_auth_methods_supported: ['private_key_jwt'] }), CimdError);
   });
 
   await asyncTest('isSharedCallbackRedirectUri flags allowed multi-tenant platform callbacks only', () => {

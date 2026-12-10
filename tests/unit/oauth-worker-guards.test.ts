@@ -71,6 +71,11 @@ export default async function run() {
     assert.strictEqual(viaBasic?.status, 401);
   });
 
+  await asyncTest('ChatGPT CIMD client_id passes the gate at /authorize', async () => {
+    const url = new URL(`${ORIGIN}/authorize?client_id=${encodeURIComponent('https://chatgpt.com/oauth/client.json')}`);
+    assert.strictEqual(await rejectUntrustedCimdClient(new Request(url), url), null);
+  });
+
   await asyncTest('gate leaves the token request body readable for the provider', async () => {
     const url = new URL(`${ORIGIN}/token`);
     const request = tokenRequest({ grant_type: 'authorization_code', client_id: TRUSTED_CIMD, code: 'abc' });
