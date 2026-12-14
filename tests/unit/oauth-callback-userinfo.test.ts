@@ -239,6 +239,95 @@ export default async function run() {
     }
   });
 
+  async function captureConsoleError<T>(fn: () => Promise<T>): Promise<{ result: T; logged: string }> {
+    const original = console.error;
+    const lines: string[] = [];
+    console.error = (...args: any[]) => { lines.push(args.map((a) => typeof a === 'string' ? a : JSON.stringify(a)).join(' ')); };
+    try {
+      return { result: await fn(), logged: lines.join('\n') };
+    } finally {
+      console.error = original;
+    }
+  }
+
+  const SECRET_VERIFIER = 'q'.repeat(43);
+
+  await asyncTest('failed token exchange logs the backend OAuth error and returns 502 naming it, without leaking secrets', async () => {
+    const { handler, env, captured, state, code } = await setupCallback({
+      storedState: {
+        authRequest: { clientId: 'cli', scope: ['mcp:access'], redirectUri: 'https://x/cb' },
+        absmartlyEndpoint: 'https://demo.absmartly.com/v1',
+        codeVerifier: SECRET_VERIFIER,
+      },
+      state: 's-token-fail',
+      code: 'c-secret-code',
+    });
+    const mock = installFetchMock([
+      () => ({ status: 401, body: { error: 'invalid_client', error_description: 'Client authentication failed' } }),
+    ]);
+    try {
+      const { result: res, logged } = await captureConsoleError(() => handler.fetch(callbackRequest(state, code), env));
+      const text = await res.text();
+      assert.strictEqual(res.status, 502);
+      assert.ok(text.includes('Token exchange with ABsmartly failed'), text);
+      assert.ok(text.includes('invalid_client: Client authentication failed'), text);
+      assert.ok(logged.includes('"status":401'), logged);
+      assert.ok(logged.includes('invalid_client'), logged);
+      assert.ok(logged.includes('https://demo.absmartly.com/auth/oauth/token'), logged);
+      for (const secret of [code, SECRET_VERIFIER, env.ABSMARTLY_OAUTH_CLIENT_SECRET]) {
+        assert.ok(!logged.includes(secret), 'logs must not contain the code, verifier or client secret');
+        assert.ok(!text.includes(secret), 'the response must not contain the code, verifier or client secret');
+      }
+      assert.strictEqual(captured.auth, undefined, 'no MCP grant may be issued');
+    } finally {
+      mock.restore();
+    }
+  });
+
+  await asyncTest('failed token exchange with a non-OAuth body logs a bounded snippet and reports the HTTP status', async () => {
+    const { handler, env, state, code } = await setupCallback({
+      storedState: {
+        authRequest: { clientId: 'cli', scope: ['mcp:access'], redirectUri: 'https://x/cb' },
+        absmartlyEndpoint: 'https://demo.absmartly.com',
+        codeVerifier: SECRET_VERIFIER,
+      },
+      state: 's-token-html',
+    });
+    const page = `<html>${'x'.repeat(5000)}</html>`;
+    const mock = installFetchMock([() => ({ status: 403, body: page })]);
+    try {
+      const { result: res, logged } = await captureConsoleError(() => handler.fetch(callbackRequest(state, code), env));
+      const text = await res.text();
+      assert.strictEqual(res.status, 502);
+      assert.ok(text.includes('HTTP 403'), text);
+      assert.ok(!text.includes('<html>'), 'an upstream HTML page must not be echoed to the user');
+      assert.ok(logged.includes('<html>'), 'the snippet is logged for diagnosis');
+      assert.ok(logged.length < 1000, `log must be bounded, got ${logged.length} chars`);
+    } finally {
+      mock.restore();
+    }
+  });
+
+  await asyncTest('token exchange network failure returns 502 and is logged', async () => {
+    const { handler, env, state, code } = await setupCallback({
+      storedState: {
+        authRequest: { clientId: 'cli', scope: ['mcp:access'], redirectUri: 'https://x/cb' },
+        absmartlyEndpoint: 'https://demo.absmartly.com',
+        codeVerifier: SECRET_VERIFIER,
+      },
+      state: 's-token-network',
+    });
+    const original = globalThis.fetch;
+    globalThis.fetch = (async () => { throw new Error('connection refused'); }) as any;
+    try {
+      const { result: res, logged } = await captureConsoleError(() => handler.fetch(callbackRequest(state, code), env));
+      assert.strictEqual(res.status, 502);
+      assert.ok(logged.includes('connection refused'), logged);
+    } finally {
+      globalThis.fetch = original;
+    }
+  });
+
   for (const [label, cookie] of [['missing', null], ['mismatched', 'attacker-binding']] as const) {
     await asyncTest(`callback with ${label} browser binding is rejected before any backend call`, async () => {
       const { handler, env, kv, captured, state, code } = await setupCallback({

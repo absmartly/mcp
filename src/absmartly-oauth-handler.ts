@@ -40,6 +40,52 @@ const ENDPOINT_HEADER = 'x-absmartly-endpoint';
 // ABsmartly endpoints (#42 keys approvals per endpoint) or on a second device with a
 // fixed-redirect-URI CIMD client; keep 0.0.5's behaviour of leaving those grants alone.
 const REVOKE_EXISTING_GRANTS_ON_NEW_LOGIN = false;
+// The worker is a gateway to the ABsmartly backend here: a backend failure is reported as
+// 502, not 500, so it is not mistaken for a worker bug.
+const HTTP_STATUS_BAD_GATEWAY = 502;
+const MESSAGE_TOKEN_EXCHANGE_FAILED = 'Token exchange with ABsmartly failed';
+const MESSAGE_USERINFO_FAILED = 'Failed to fetch user identity from ABsmartly';
+// Bounds what an upstream error page (e.g. a WAF HTML page) adds to logs and responses.
+const MAX_UPSTREAM_ERROR_CHARS = 300;
+// RFC 6749 section 5.2: error and error_description are printable ASCII.
+const OAUTH_ERROR_TEXT = /^[\x20-\x7e]*$/;
+
+interface UpstreamFailure {
+  status: number;
+  error?: string;
+  errorDescription?: string;
+  bodySnippet?: string;
+}
+
+function truncate(text: string): string {
+  return text.length > MAX_UPSTREAM_ERROR_CHARS ? `${text.slice(0, MAX_UPSTREAM_ERROR_CHARS)}...` : text;
+}
+
+function oauthErrorField(value: unknown): string | undefined {
+  return typeof value === 'string' && OAUTH_ERROR_TEXT.test(value) ? truncate(value) : undefined;
+}
+
+// Reads a failed backend response into fields that are safe to log: the backend's OAuth
+// error and description, or a bounded snippet of a non-OAuth body. The request is never
+// included, so codes, verifiers and secrets cannot reach the logs.
+async function describeUpstreamFailure(response: Response): Promise<UpstreamFailure> {
+  const text = await response.text().catch(() => '');
+  try {
+    const body = JSON.parse(text) as { error?: unknown; error_description?: unknown };
+    const error = oauthErrorField(body?.error);
+    if (error) return { status: response.status, error, errorDescription: oauthErrorField(body.error_description) };
+  } catch {
+    // Not JSON: fall through to the snippet.
+  }
+  return { status: response.status, bodySnippet: truncate(text) };
+}
+
+function upstreamFailureMessage(message: string, failure: UpstreamFailure): string {
+  const reason = failure.error
+    ? `${failure.error}${failure.errorDescription ? `: ${failure.errorDescription}` : ''}`
+    : `HTTP ${failure.status}`;
+  return `${message} (${reason}). Please restart the connection from your MCP client.`;
+}
 
 function kvStateStore(kv: KVNamespace): OAuthStateStore {
   return {
@@ -236,19 +282,25 @@ export class ABsmartlyOAuthHandler extends Hono<{ Bindings: OAuthBindings }> {
 
       debug('Exchanging code with ABsmartly:', tokenUrl);
 
-      const tokenResponse = await fetch(tokenUrl, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/x-www-form-urlencoded',
-          'Accept': 'application/json',
-        },
-        body: tokenBody,
-      });
+      let tokenResponse: Response;
+      try {
+        tokenResponse = await fetch(tokenUrl, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/x-www-form-urlencoded',
+            'Accept': 'application/json',
+          },
+          body: tokenBody,
+        });
+      } catch (e) {
+        console.error('ABsmartly token exchange request failed:', { tokenUrl, error: e instanceof Error ? e.message : String(e) });
+        return c.text(`${MESSAGE_TOKEN_EXCHANGE_FAILED}. Please restart the connection from your MCP client.`, HTTP_STATUS_BAD_GATEWAY);
+      }
 
       if (!tokenResponse.ok) {
-        const errorText = await tokenResponse.text();
-        debug('Token exchange failed:', errorText);
-        return c.text('Token exchange with ABsmartly failed', 500);
+        const failure = await describeUpstreamFailure(tokenResponse);
+        console.error('ABsmartly token exchange failed:', { tokenUrl, ...failure });
+        return c.text(upstreamFailureMessage(MESSAGE_TOKEN_EXCHANGE_FAILED, failure), HTTP_STATUS_BAD_GATEWAY);
       }
 
       const tokenData = await tokenResponse.json() as { access_token: string; api_key?: string; absmartly_api_key?: string };
@@ -265,15 +317,15 @@ export class ABsmartlyOAuthHandler extends Hono<{ Bindings: OAuthBindings }> {
           },
         });
         if (!userInfoResponse.ok) {
-          const errorText = await userInfoResponse.text();
-          debug('userinfo request failed:', userInfoResponse.status, errorText);
-          return c.text('Failed to fetch user identity from ABsmartly', 500);
+          const failure = await describeUpstreamFailure(userInfoResponse);
+          console.error('ABsmartly userinfo request failed:', { userInfoUrl, ...failure });
+          return c.text(MESSAGE_USERINFO_FAILED, 500);
         }
         userInfo = await userInfoResponse.json();
         debug('userinfo response keys:', Object.keys(userInfo || {}));
       } catch (error) {
-        debug('userinfo request error:', error);
-        return c.text('Failed to fetch user identity from ABsmartly', 500);
+        console.error('ABsmartly userinfo request error:', { userInfoUrl, error: error instanceof Error ? error.message : String(error) });
+        return c.text(MESSAGE_USERINFO_FAILED, 500);
       }
 
       const finalEmail: string = userInfo?.email || userInfo?.sub;
